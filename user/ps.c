@@ -31,13 +31,13 @@ main(void)
             state = "RUNNABLE";
             break;
         case 4:
-            state = "RUNNING";
+            state = "RUNNING ";
             break;
         case 5:
-            state = "ZOMBIE";
+            state = "ZOMBIE  ";
             break;
         default:
-            state = "UNKNOWN";
+            state = "UNKNOWN ";
         }
 
         printf("%d\t%d\t%s\t%lu\t%s\n",
