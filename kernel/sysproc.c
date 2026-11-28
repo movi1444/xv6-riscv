@@ -120,9 +120,9 @@ sys_getprocs(void)
 {
     uint64 user_buf;
     int max;
-
-    argaddr(0, &user_buf);
-    argint(1, &max);
+    
+    argint(0, &max);
+    argaddr(1, &user_buf);
 
     if (max <= 0 || user_buf == 0)
         return -1;
