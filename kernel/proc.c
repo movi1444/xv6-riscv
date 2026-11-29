@@ -26,6 +26,183 @@ extern char trampoline[]; // trampoline.S
 // must be acquired before any p->lock.
 struct spinlock wait_lock;
 
+#ifdef MLFQ
+static struct spinlock mlfq_rand_lock;
+static uint mlfq_random_seed = 1;
+static int rr_last[NCPU];
+
+static uint
+mlfq_random(void)
+{
+  uint value;
+
+  acquire(&mlfq_rand_lock);
+
+  // Linear Congruential Generator
+  mlfq_random_seed = 1103515245 * mlfq_random_seed + 12345;
+  value = (mlfq_random_seed >> 16) % 100;
+
+  release(&mlfq_rand_lock);
+  return value;
+}
+
+static void
+mlfq_init_proc(struct proc *p, int queue)
+{
+  p->queue = queue;
+  p->queue_enter_tick = ticks;
+  p->waiting_ticks = 0;
+  p->burst_time = DEFAULT_BURST_TIME;
+  p->confidence = DEFAULT_CONFIDENCE;
+  p->quantum_ticks = 0;
+}
+
+static void
+mlfq_promote(struct proc *p)
+{
+  if (p->queue > MLFQ_QUEUE_1) {
+    p->queue--;
+
+    p->queue_enter_tick = ticks;
+    p->waiting_ticks = 0;
+    p->quantum_ticks = 0;
+  }
+}
+
+void
+mlfq_tick(void)
+{
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE) {
+      p->waiting_ticks++;
+
+      if (p->waiting_ticks >= MLFQ_AGING_LIMIT && p->queue > MLFQ_QUEUE_1)
+        mlfq_promote(p);
+    }
+
+    release(&p->lock);
+  }
+}
+
+int
+mlfq_quantum_expired(struct proc *p)
+{
+  int expired = 0;
+
+  acquire(&p->lock);
+
+  if (p->queue == MLFQ_QUEUE_1) {
+    p->quantum_ticks++;
+
+    if (p->quantum_ticks >= RR_QUANTUM) {
+      p->quantum_ticks = 0;
+      expired = 1;
+    }
+  } 
+  else if (p->queue == MLFQ_QUEUE_2)
+    p->burst_time++;
+
+  release(&p->lock);
+  return expired;
+}
+
+/*
+ * Select a runnable process from Queue 2.
+ * Candidates are considered in ascending burst_time order.
+ */
+static struct proc*
+mlfq_pick_queue2(void)
+{
+  struct proc *candidates[NPROC];
+  struct proc *p;
+  struct proc *tmp;
+  int count = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2)
+      candidates[count++] = p;
+
+    release(&p->lock);
+  }
+
+  // Sort candidates by burst_time.
+  for (int i = 0; i < count; i++) {
+    for (int j = i + 1; j < count; j++) {
+      int bi, bj;
+
+      acquire(&candidates[i]->lock);
+      bi = candidates[i]->burst_time;
+      release(&candidates[i]->lock);
+
+      acquire(&candidates[j]->lock);
+      bj = candidates[j]->burst_time;
+      release(&candidates[j]->lock);
+
+      if (bj < bi) {
+        tmp = candidates[i];
+        candidates[i] = candidates[j];
+        candidates[j] = tmp;
+      }
+    }
+  }
+
+  for (int i = 0; i < count; i++) {
+    int confidence, runnable;
+    uint random_value;
+    p = candidates[i];
+
+    acquire(&p->lock);
+    runnable = (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2);
+    confidence = p->confidence;
+    release(&p->lock);
+
+    if (!runnable)
+      continue;
+
+    // The last candidate is always selected.
+    if (i == count - 1)
+      return p;
+
+    random_value = mlfq_random();
+    if (random_value <= confidence)
+      return p;
+  }
+
+  return 0;
+}
+
+/*
+ * Select the oldest runnable process from Queue 3.
+ */
+static struct proc*
+mlfq_pick_queue3(void)
+{
+  struct proc *p;
+  struct proc *selected = 0;
+  uint oldest_tick = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_3)
+      if (selected == 0 || p->queue_enter_tick < oldest_tick) {
+        selected = p;
+        oldest_tick = p->queue_enter_tick;
+      }
+
+    release(&p->lock);
+  }
+
+  return selected;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -51,10 +228,19 @@ procinit(void)
 
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
+  #ifdef MLFQ
+    initlock(&mlfq_rand_lock, "mlfq_rand");
+    for (int i = 0; i < NCPU; i++)
+      rr_last[i] = -1;
+  #endif
+
   for (p = proc; p < &proc[NPROC]; p++) {
     initlock(&p->lock, "proc");
     p->state = UNUSED;
     p->kstack = KSTACK((int)(p - proc));
+    #ifdef MLFQ
+      mlfq_init_proc(p, MLFQ_QUEUE_3);
+    #endif
   }
 }
 
@@ -124,6 +310,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  #ifdef MLFQ
+    mlfq_init_proc(p, MLFQ_QUEUE_3);
+  #endif
 
   // Allocate a trapframe page.
   if ((p->trapframe = (struct trapframe *)kalloc()) == 0) {
@@ -225,6 +414,10 @@ userinit(void)
 
   p->cwd = namei("/");
 
+  #ifdef MLFQ
+    mlfq_init_proc(p, MLFQ_QUEUE_1);
+  #endif
+
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -288,6 +481,9 @@ kfork(void)
   np->cwd = idup(p->cwd);
 
   safestrcpy(np->name, p->name, sizeof(p->name));
+  #ifdef MLFQ
+    mlfq_init_proc(np, MLFQ_QUEUE_3);
+  #endif
 
   pid = np->pid;
 
@@ -432,40 +628,138 @@ scheduler(void)
   struct cpu *c = mycpu();
 
   c->proc = 0;
+
   for (;;) {
-    // The most recent process to run may have had interrupts
-    // turned off; enable them to avoid a deadlock if all
-    // processes are waiting. Then turn them back off
-    // to avoid a possible race between an interrupt
-    // and wfi.
     intr_on();
     intr_off();
 
     int found = 0;
+
+#ifdef MLFQ
+    /*
+     * Select the highest-priority non-empty queue.
+     */
+    // Detect shell and place it in Queue 1.
     for (p = proc; p < &proc[NPROC]; p++) {
       acquire(&p->lock);
-      if (p->state == RUNNABLE) {
-        // Switch to chosen process.  It is the process's job
-        // to release its lock and then reacquire it
-        // before jumping back to us.
+
+      if (p->state == RUNNABLE &&
+          strcmp(p->name, "sh") == 0 &&
+          p->queue != MLFQ_QUEUE_1)
+        mlfq_init_proc(p, MLFQ_QUEUE_1);
+
+      release(&p->lock);
+    }
+
+    /*
+     * Queue 1: Round Robin.
+     */
+    int cpu_id = cpuid();
+    int start = (rr_last[cpu_id] + 1) % NPROC;
+
+    for (int i = 0; i < NPROC; i++) {
+      int index = (start + i) % NPROC;
+      p = &proc[index];
+
+      acquire(&p->lock);
+
+      if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_1) {
         p->state = RUNNING;
+        p->waiting_ticks = 0;
+        p->quantum_ticks = 0;
+
+        rr_last[cpu_id] = index;
         c->proc = p;
+
         swtch(&c->context, &p->context);
 
-        // Don't re-enable interrupts on release.
         mycpu()->intena = 0;
-
-        // Process is done running for now.
-        // It should have changed its p->state before coming back.
         c->proc = 0;
         found = 1;
       }
+
       release(&p->lock);
     }
-    if (found == 0) {
-      // nothing to run; stop running on this core until an interrupt.
-      asm volatile("wfi");
+
+    /*
+     * Queue 2: Probabilistic SJF-like scheduling.
+     */
+    if (!found) {
+      p = mlfq_pick_queue2();
+
+      if (p != 0) {
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2) {
+          p->state = RUNNING;
+          p->waiting_ticks = 0;
+          p->quantum_ticks = 0;
+
+          c->proc = p;
+
+          swtch(&c->context, &p->context);
+
+          mycpu()->intena = 0;
+          c->proc = 0;
+          found = 1;
+        }
+
+        release(&p->lock);
+      }
     }
+
+    /*
+     * Queue 3: FCFS.
+     */
+    if (!found) {
+      p = mlfq_pick_queue3();
+
+      if (p != 0) {
+        acquire(&p->lock);
+
+        if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_3) {
+          p->state = RUNNING;
+          p->waiting_ticks = 0;
+          p->quantum_ticks = 0;
+
+          c->proc = p;
+
+          swtch(&c->context, &p->context);
+
+          mycpu()->intena = 0;
+          c->proc = 0;
+          found = 1;
+        }
+
+        release(&p->lock);
+      }
+    }
+
+#else
+    /*
+     * Original Round Robin scheduler.
+     */
+    for (p = proc; p < &proc[NPROC]; p++) {
+      acquire(&p->lock);
+
+      if (p->state == RUNNABLE) {
+        p->state = RUNNING;
+        c->proc = p;
+
+        swtch(&c->context, &p->context);
+
+        mycpu()->intena = 0;
+        c->proc = 0;
+        found = 1;
+      }
+
+      release(&p->lock);
+    }
+
+#endif
+
+    if (found == 0)
+      asm volatile("wfi");
   }
 }
 

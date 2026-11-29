@@ -77,6 +77,15 @@ struct trapframe {
 };
 
 enum procstate { UNUSED, USED, SLEEPING, RUNNABLE, RUNNING, ZOMBIE };
+#define MLFQ_QUEUE_1 1
+#define MLFQ_QUEUE_2 2
+#define MLFQ_QUEUE_3 3
+
+#define RR_QUANTUM 5
+#define MLFQ_AGING_LIMIT 800
+
+#define DEFAULT_BURST_TIME 2
+#define DEFAULT_CONFIDENCE 50
 
 // Per-process state
 struct proc {
@@ -101,4 +110,10 @@ struct proc {
   struct file *ofile[NOFILE];  // Open files
   struct inode *cwd;           // Current directory
   char name[16];               // Process name (debugging)
+  int queue;                  // 1, 2, 3
+  uint queue_enter_tick;      // Last time entered current queue
+  uint waiting_ticks;
+  int burst_time;             // Estimated CPU burst
+  int confidence;             // from 0 to 100
+  int quantum_ticks;          // Ticks consumed in current RR quantum
 };

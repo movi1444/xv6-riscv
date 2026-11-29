@@ -1,6 +1,16 @@
 K=kernel
 U=user
 
+SCHEDULER ?= RR
+
+ifeq ($(SCHEDULER),MLFQ)
+CFLAGS += -DMLFQ
+else ifeq ($(SCHEDULER),RR)
+CFLAGS += -DRR
+else
+$(error Unsupported scheduler: $(SCHEDULER))
+endif
+
 OBJS = \
   $K/entry.o \
   $K/start.o \
