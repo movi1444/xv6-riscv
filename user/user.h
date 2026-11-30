@@ -52,3 +52,4 @@ void *malloc(uint);
 void free(void *);
 
 int setburst(int burst_time, int confidence);
+int sleep(int);

@@ -253,19 +253,10 @@ mlfq_pick_next(void)
 
   acquire(&mlfq_sched_lock);
 
-  // init enters Queue 1 in userinit(). The shell is moved to Queue 1
-  // once its executable name is visible after exec().
-  for (p = proc; p < &proc[NPROC]; p++) {
-    acquire(&p->lock);
-    if (p->state == RUNNABLE && strncmp(p->name, "sh", sizeof("sh")) == 0 &&
-        p->queue != MLFQ_QUEUE_1) {
-      p->queue = MLFQ_QUEUE_1;
-      p->queue_enter_tick = ticks;
-      p->waiting_ticks = 0;
-      p->quantum_ticks = 0;
-    }
-    release(&p->lock);
-  }
+  // init is assigned Queue 1 in userinit(). The shell is assigned
+  // Queue 1 by exec() after its own executable name has been installed.
+  // Do not infer the process identity from p->name here: a freshly forked
+  // child temporarily inherits the parent's name ("sh") before exec().
 
   p = mlfq_reserve_queue1_locked();
   if (p == 0)
