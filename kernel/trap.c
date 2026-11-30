@@ -16,14 +16,6 @@ void kernelvec();
 
 extern int devintr();
 
-/*
- * MLFQ helper functions implemented in proc.c.
- */
-#ifdef MLFQ
-  extern void mlfq_tick(void);
-  extern int mlfq_quantum_expired(struct proc *p);
-#endif
-
 void
 trapinit(void)
 {

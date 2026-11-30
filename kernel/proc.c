@@ -27,23 +27,25 @@ extern char trampoline[]; // trampoline.S
 struct spinlock wait_lock;
 
 #ifdef MLFQ
-static struct spinlock mlfq_rand_lock;
+// Serializes the short scheduling decision across CPUs. It is never held
+// while a process is executing or while swtch() is in progress.
+static struct spinlock mlfq_sched_lock;
 static uint mlfq_random_seed = 1;
-static int rr_last[NCPU];
+static int rr_last = -1;
+
+struct mlfq_candidate {
+  struct proc *p;
+  int burst_time;
+  int confidence;
+  int pid;
+};
 
 static uint
-mlfq_random(void)
+mlfq_random_locked(void)
 {
-  uint value;
-
-  acquire(&mlfq_rand_lock);
-
-  // Linear Congruential Generator
+  // Caller holds mlfq_sched_lock.
   mlfq_random_seed = 1103515245 * mlfq_random_seed + 12345;
-  value = (mlfq_random_seed >> 16) % 100;
-
-  release(&mlfq_rand_lock);
-  return value;
+  return (mlfq_random_seed >> 16) % 100;
 }
 
 static void
@@ -57,12 +59,12 @@ mlfq_init_proc(struct proc *p, int queue)
   p->quantum_ticks = 0;
 }
 
+// p->lock must be held.
 static void
 mlfq_promote(struct proc *p)
 {
   if (p->queue > MLFQ_QUEUE_1) {
     p->queue--;
-
     p->queue_enter_tick = ticks;
     p->waiting_ticks = 0;
     p->quantum_ticks = 0;
@@ -74,16 +76,15 @@ mlfq_tick(void)
 {
   struct proc *p;
 
+  // Called once per global timer tick, by CPU 0.
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-
     if (p->state == RUNNABLE) {
       p->waiting_ticks++;
-
-      if (p->waiting_ticks >= MLFQ_AGING_LIMIT && p->queue > MLFQ_QUEUE_1)
+      if (p->waiting_ticks >= MLFQ_AGING_LIMIT &&
+          p->queue > MLFQ_QUEUE_1)
         mlfq_promote(p);
     }
-
     release(&p->lock);
   }
 }
@@ -91,61 +92,73 @@ mlfq_tick(void)
 int
 mlfq_quantum_expired(struct proc *p)
 {
-  int expired = 0;
-
-  acquire(&p->lock);
+  // The current process is RUNNING on this CPU, so no other CPU can
+  // update its quantum/burst counters. Do not acquire p->lock here:
+  // this function is called from trap handling.
+  if (p == 0)
+    return 0;
 
   if (p->queue == MLFQ_QUEUE_1) {
     p->quantum_ticks++;
-
     if (p->quantum_ticks >= RR_QUANTUM) {
       p->quantum_ticks = 0;
-      expired = 1;
+      return 1;
     }
-  } 
-  else if (p->queue == MLFQ_QUEUE_2)
+  } else if (p->queue == MLFQ_QUEUE_2) {
     p->burst_time++;
-
-  release(&p->lock);
-  return expired;
+  }
+  return 0;
 }
 
-/*
- * Select a runnable process from Queue 2.
- * Candidates are considered in ascending burst_time order.
- */
-static struct proc*
-mlfq_pick_queue2(void)
+static struct proc *
+mlfq_reserve_queue1_locked(void)
 {
-  struct proc *candidates[NPROC];
+  // Caller holds mlfq_sched_lock. Return with selected p->lock held.
+  for (int i = 1; i <= NPROC; i++) {
+    int index = (rr_last + i) % NPROC;
+    struct proc *p = &proc[index];
+
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_1) {
+      p->state = RUNNING;
+      p->waiting_ticks = 0;
+      p->quantum_ticks = 0;
+      rr_last = index;
+      return p;
+    }
+    release(&p->lock);
+  }
+  return 0;
+}
+
+static struct proc *
+mlfq_reserve_queue2_locked(void)
+{
+  struct mlfq_candidate candidates[NPROC];
   struct proc *p;
-  struct proc *tmp;
   int count = 0;
 
+  // Snapshot runnable Queue 2 candidates while the global selection lock
+  // prevents another CPU's scheduler from making a competing decision.
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-
-    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2)
-      candidates[count++] = p;
-
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2) {
+      candidates[count].p = p;
+      candidates[count].burst_time = p->burst_time;
+      candidates[count].confidence = p->confidence;
+      candidates[count].pid = p->pid;
+      count++;
+    }
     release(&p->lock);
   }
 
-  // Sort candidates by burst_time.
+  // Sort by ascending estimated burst time; PID breaks ties deterministically.
   for (int i = 0; i < count; i++) {
     for (int j = i + 1; j < count; j++) {
-      int bi, bj;
-
-      acquire(&candidates[i]->lock);
-      bi = candidates[i]->burst_time;
-      release(&candidates[i]->lock);
-
-      acquire(&candidates[j]->lock);
-      bj = candidates[j]->burst_time;
-      release(&candidates[j]->lock);
-
-      if (bj < bi) {
-        tmp = candidates[i];
+      if (candidates[j].burst_time < candidates[i].burst_time ||
+          (candidates[j].burst_time == candidates[i].burst_time &&
+           candidates[j].pid < candidates[i].pid)) {
+        struct mlfq_candidate tmp = candidates[i];
         candidates[i] = candidates[j];
         candidates[j] = tmp;
       }
@@ -153,53 +166,115 @@ mlfq_pick_queue2(void)
   }
 
   for (int i = 0; i < count; i++) {
-    int confidence, runnable;
-    uint random_value;
-    p = candidates[i];
+    int selected;
 
-    acquire(&p->lock);
-    runnable = (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2);
-    confidence = p->confidence;
-    release(&p->lock);
-
-    if (!runnable)
+    if (i == count - 1) {
+      selected = 1;
+    } else {
+      int confidence = candidates[i].confidence;
+      uint random_value = mlfq_random_locked();
+      // Confidence is a percentage and random_value is in [0, 99].
+      selected = (random_value < (uint)confidence);
+    }
+    if (!selected)
       continue;
 
-    // The last candidate is always selected.
-    if (i == count - 1)
+    p = candidates[i].p;
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2) {
+      p->state = RUNNING;
+      p->waiting_ticks = 0;
+      p->quantum_ticks = 0;
       return p;
+    }
+    release(&p->lock);
+  }
 
-    random_value = mlfq_random();
-    if (random_value <= confidence)
+  // The candidate that was last in the snapshot may have been promoted by
+  // the aging tick. In that case, reserve the last candidate that is still
+  // runnable in Queue 2, preserving the mandatory fallback selection.
+  for (int i = count - 1; i >= 0; i--) {
+    p = candidates[i].p;
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2) {
+      p->state = RUNNING;
+      p->waiting_ticks = 0;
+      p->quantum_ticks = 0;
       return p;
+    }
+    release(&p->lock);
   }
 
   return 0;
 }
 
-/*
- * Select the oldest runnable process from Queue 3.
- */
-static struct proc*
-mlfq_pick_queue3(void)
+static struct proc *
+mlfq_reserve_queue3_locked(void)
 {
   struct proc *p;
   struct proc *selected = 0;
   uint oldest_tick = 0;
+  int oldest_pid = 0;
 
+  // Find oldest candidate. Queue 3 processes are revalidated and reserved
+  // below while mlfq_sched_lock is still held.
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-
-    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_3)
-      if (selected == 0 || p->queue_enter_tick < oldest_tick) {
-        selected = p;
-        oldest_tick = p->queue_enter_tick;
-      }
-
+    if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_3 &&
+        (selected == 0 || p->queue_enter_tick < oldest_tick ||
+         (p->queue_enter_tick == oldest_tick && p->pid < oldest_pid))) {
+      selected = p;
+      oldest_tick = p->queue_enter_tick;
+      oldest_pid = p->pid;
+    }
     release(&p->lock);
   }
 
-  return selected;
+  if (selected != 0) {
+    acquire(&selected->lock);
+    if (selected->state == RUNNABLE &&
+        selected->queue == MLFQ_QUEUE_3) {
+      selected->state = RUNNING;
+      selected->waiting_ticks = 0;
+      selected->quantum_ticks = 0;
+      return selected;
+    }
+    release(&selected->lock);
+  }
+  return 0;
+}
+
+// Returns the selected process with p->lock held, or 0. The global lock is
+// released before returning, so it is never held across a context switch.
+static struct proc *
+mlfq_pick_next(void)
+{
+  struct proc *p;
+
+  acquire(&mlfq_sched_lock);
+
+  // init enters Queue 1 in userinit(). The shell is moved to Queue 1
+  // once its executable name is visible after exec().
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+    if (p->state == RUNNABLE && strncmp(p->name, "sh", sizeof("sh")) == 0 &&
+        p->queue != MLFQ_QUEUE_1) {
+      p->queue = MLFQ_QUEUE_1;
+      p->queue_enter_tick = ticks;
+      p->waiting_ticks = 0;
+      p->quantum_ticks = 0;
+    }
+    release(&p->lock);
+  }
+
+  p = mlfq_reserve_queue1_locked();
+  if (p == 0)
+    p = mlfq_reserve_queue2_locked();
+  if (p == 0)
+    p = mlfq_reserve_queue3_locked();
+
+  release(&mlfq_sched_lock);
+  return p;
 }
 #endif
 
@@ -229,9 +304,8 @@ procinit(void)
   initlock(&pid_lock, "nextpid");
   initlock(&wait_lock, "wait_lock");
   #ifdef MLFQ
-    initlock(&mlfq_rand_lock, "mlfq_rand");
-    for (int i = 0; i < NCPU; i++)
-      rr_last[i] = -1;
+    initlock(&mlfq_sched_lock, "mlfq_sched");
+    rr_last = -1;
   #endif
 
   for (p = proc; p < &proc[NPROC]; p++) {
@@ -418,6 +492,10 @@ userinit(void)
     mlfq_init_proc(p, MLFQ_QUEUE_1);
   #endif
 
+#ifdef MLFQ
+  p->queue_enter_tick = ticks;
+  p->waiting_ticks = 0;
+#endif
   p->state = RUNNABLE;
 
   release(&p->lock);
@@ -494,6 +572,10 @@ kfork(void)
   release(&wait_lock);
 
   acquire(&np->lock);
+#ifdef MLFQ
+  np->queue_enter_tick = ticks;
+  np->waiting_ticks = 0;
+#endif
   np->state = RUNNABLE;
   release(&np->lock);
 
@@ -636,103 +718,14 @@ scheduler(void)
     int found = 0;
 
 #ifdef MLFQ
-    /*
-     * Select the highest-priority non-empty queue.
-     */
-    // Detect shell and place it in Queue 1.
-    for (p = proc; p < &proc[NPROC]; p++) {
-      acquire(&p->lock);
-
-      if (p->state == RUNNABLE &&
-          strcmp(p->name, "sh") == 0 &&
-          p->queue != MLFQ_QUEUE_1)
-        mlfq_init_proc(p, MLFQ_QUEUE_1);
-
+    p = mlfq_pick_next();
+    if (p != 0) {
+      c->proc = p;
+      swtch(&c->context, &p->context);
+      mycpu()->intena = 0;
+      c->proc = 0;
       release(&p->lock);
-    }
-
-    /*
-     * Queue 1: Round Robin.
-     */
-    int cpu_id = cpuid();
-    int start = (rr_last[cpu_id] + 1) % NPROC;
-
-    for (int i = 0; i < NPROC; i++) {
-      int index = (start + i) % NPROC;
-      p = &proc[index];
-
-      acquire(&p->lock);
-
-      if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_1) {
-        p->state = RUNNING;
-        p->waiting_ticks = 0;
-        p->quantum_ticks = 0;
-
-        rr_last[cpu_id] = index;
-        c->proc = p;
-
-        swtch(&c->context, &p->context);
-
-        mycpu()->intena = 0;
-        c->proc = 0;
-        found = 1;
-      }
-
-      release(&p->lock);
-    }
-
-    /*
-     * Queue 2: Probabilistic SJF-like scheduling.
-     */
-    if (!found) {
-      p = mlfq_pick_queue2();
-
-      if (p != 0) {
-        acquire(&p->lock);
-
-        if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_2) {
-          p->state = RUNNING;
-          p->waiting_ticks = 0;
-          p->quantum_ticks = 0;
-
-          c->proc = p;
-
-          swtch(&c->context, &p->context);
-
-          mycpu()->intena = 0;
-          c->proc = 0;
-          found = 1;
-        }
-
-        release(&p->lock);
-      }
-    }
-
-    /*
-     * Queue 3: FCFS.
-     */
-    if (!found) {
-      p = mlfq_pick_queue3();
-
-      if (p != 0) {
-        acquire(&p->lock);
-
-        if (p->state == RUNNABLE && p->queue == MLFQ_QUEUE_3) {
-          p->state = RUNNING;
-          p->waiting_ticks = 0;
-          p->quantum_ticks = 0;
-
-          c->proc = p;
-
-          swtch(&c->context, &p->context);
-
-          mycpu()->intena = 0;
-          c->proc = 0;
-          found = 1;
-        }
-
-        release(&p->lock);
-      }
+      found = 1;
     }
 
 #else
@@ -797,6 +790,10 @@ yield(void)
   struct proc *p = myproc();
   acquire(&p->lock);
   p->state = RUNNABLE;
+#ifdef MLFQ
+    p->waiting_ticks = 0;
+    p->queue_enter_tick = ticks;
+#endif
   sched();
   release(&p->lock);
 }
@@ -882,6 +879,10 @@ wakeup(void *chan)
       // go to sleep, also set it back to RUNNING.
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+#ifdef MLFQ
+        p->queue_enter_tick = ticks;
+        p->waiting_ticks = 0;
+#endif
       }
     }
     release(&p->lock);
@@ -906,6 +907,10 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
+#ifdef MLFQ
+        p->queue_enter_tick = ticks;
+        p->waiting_ticks = 0;
+#endif
       }
       release(&p->lock);
       return 0;
