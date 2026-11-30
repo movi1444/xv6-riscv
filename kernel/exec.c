@@ -129,7 +129,8 @@ kexec(char *path, char **argv)
       last = s + 1;
   safestrcpy(p->name, last, sizeof(p->name));
   #ifdef MLFQ
-    if (strcmp(p->name, "init") == 0 || strcmp(p->name, "sh") == 0) {
+    if (strncmp(p->name, "init", sizeof("init")) == 0 ||
+        strncmp(p->name, "sh", sizeof("sh")) == 0) {
       p->queue = MLFQ_QUEUE_1;
       p->queue_enter_tick = ticks;
       p->waiting_ticks = 0;

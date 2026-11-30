@@ -104,8 +104,7 @@ int             either_copyout(int user_dst, uint64 dst, void *src, uint64 len);
 int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 void            mlfq_tick(void);
-void            mlfq_reset_waiting(struct proc *p);
-int             mlfq_set_burst(int burst_time, int confidence);
+int             mlfq_quantum_expired(struct proc *p);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

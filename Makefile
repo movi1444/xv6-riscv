@@ -4,9 +4,9 @@ U=user
 SCHEDULER ?= RR
 
 ifeq ($(SCHEDULER),MLFQ)
-CFLAGS += -DMLFQ
+SCHEDULER_FLAGS = -DMLFQ
 else ifeq ($(SCHEDULER),RR)
-CFLAGS += -DRR
+SCHEDULER_FLAGS = -DRR
 else
 $(error Unsupported scheduler: $(SCHEDULER))
 endif
@@ -99,6 +99,9 @@ ifneq ($(shell $(CC) -dumpspecs 2>/dev/null | grep -e '[^f]nopie'),)
 CFLAGS += -fno-pie -nopie
 endif
 
+# Apply the selected scheduler after CFLAGS has been initialized.
+CFLAGS += $(SCHEDULER_FLAGS)
+
 LDFLAGS = -z max-page-size=4096
 
 $K/kernel: $(OBJS) $K/kernel.ld
@@ -164,6 +167,10 @@ UPROGS=\
 	$U/_dorphan\
 	$U/_sync\
 	$U/_testfork\
+	$U/_mlfqtest\
+	$U/_mlfqagingtest\
+	$U/_mlfqschedtest\
+	$U/_mlfqsmp_test\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
