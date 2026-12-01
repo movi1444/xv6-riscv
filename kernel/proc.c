@@ -461,6 +461,35 @@ allocpid()
   return pid;
 }
 
+#ifdef CFS
+// p->lock must be held.
+static void
+cfs_normalize_vruntime(struct proc *target)
+{
+  struct proc *p;
+  uint64 min_vruntime = ~0ULL;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    if (p == target)
+      continue;
+
+    acquire(&p->lock);
+
+    if ((p->state == RUNNABLE || p->state == RUNNING) &&
+        (!found || p->vruntime < min_vruntime)) {
+      min_vruntime = p->vruntime;
+      found = 1;
+    }
+
+    release(&p->lock);
+  }
+
+  if (found && target->vruntime < min_vruntime)
+    target->vruntime = min_vruntime;
+}
+#endif
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -490,6 +519,10 @@ found:
   p->cfs_slice_ticks = 2;
   #ifdef MLFQ
     mlfq_init_proc(p, MLFQ_QUEUE_3);
+  #endif
+
+  #ifdef CFS
+    cfs_normalize_vruntime(p);
   #endif
 
   // Allocate a trapframe page.
@@ -985,20 +1018,15 @@ wakeup(void *chan)
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->chan == chan) {
-      // If the process is waiting for wakeups on this channel,
-      // signal that the wakeup happened by clearing p->chan.
-      p->chan = 0;
-
-      // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
-      if (p->state == SLEEPING) {
-        p->state = RUNNABLE;
-#ifdef MLFQ
-        p->queue_enter_tick = ticks;
-        p->waiting_ticks = 0;
-#endif
-      }
+    if (p->state == SLEEPING) {
+      p->state = RUNNABLE;
+    #ifdef MLFQ
+      p->queue_enter_tick = ticks;
+      p->waiting_ticks = 0;
+    #endif
+    #ifdef CFS
+      cfs_normalize_vruntime(p);
+    #endif
     }
     release(&p->lock);
   }
@@ -1022,10 +1050,13 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
-#ifdef MLFQ
+      #ifdef MLFQ
         p->queue_enter_tick = ticks;
         p->waiting_ticks = 0;
-#endif
+      #endif
+      #ifdef CFS
+        cfs_normalize_vruntime(p);
+      #endif
       }
       release(&p->lock);
       return 0;
@@ -1111,7 +1142,8 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s nice=%d vruntime=%lu",
+       p->pid, state, p->name, p->nice, p->vruntime);
     printk("\n");
   }
 }
