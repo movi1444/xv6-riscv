@@ -1011,6 +1011,7 @@ sleep(void)
 }
 
 // Wake up all processes sleeping on channel chan.
+
 void
 wakeup(void *chan)
 {
@@ -1018,19 +1019,30 @@ wakeup(void *chan)
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->state == SLEEPING) {
-      p->state = RUNNABLE;
-    #ifdef MLFQ
-      p->queue_enter_tick = ticks;
-      p->waiting_ticks = 0;
-    #endif
-    #ifdef CFS
-      cfs_normalize_vruntime(p);
-    #endif
+
+    if (p->chan == chan) {
+      if (p->state == SLEEPING) {
+        p->state = RUNNABLE;
+
+#ifdef MLFQ
+        p->queue_enter_tick = ticks;
+        p->waiting_ticks = 0;
+#endif
+
+#ifdef CFS
+        cfs_normalize_vruntime(p);
+#endif
+      }
+
+      // Clear the channel to prevent sleeping
+      // if the wakeup happened before sleep().
+      p->chan = 0;
     }
+
     release(&p->lock);
   }
 }
+
 
 // Kill the process with the given pid.
 // The victim won't exit until it tries to return

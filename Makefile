@@ -173,6 +173,7 @@ UPROGS=\
 	$U/_mlfqagingtest\
 	$U/_mlfqschedtest\
 	$U/_mlfqsmp_test\
+	$U/_cfstest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)
