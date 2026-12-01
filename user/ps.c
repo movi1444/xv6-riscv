@@ -15,7 +15,7 @@ main(void)
         exit(1);
     }
 
-    printf("PID\tPPID\tSTATE\t\tSIZE\tNAME\n");
+    printf("PID\tPPID\tQUEUE\tTICKS\tCBT\tSTATE\t\tSIZE\tNAME\n");
 
     for (int i = 0; i < n; i++) {
         char *state;
@@ -31,18 +31,21 @@ main(void)
             state = "RUNNABLE";
             break;
         case 4:
-            state = "RUNNING";
+            state = "RUNNING ";
             break;
         case 5:
-            state = "ZOMBIE";
+            state = "ZOMBIE  ";
             break;
         default:
-            state = "UNKNOWN";
+            state = "UNKNOWN ";
         }
 
-        printf("%d\t%d\t%s\t%lu\t%s\n",
+        printf("%d\t%d\t%d\t%u\t%d\t%s\t%lu\t%s\n",
                info[i].pid,
                info[i].ppid,
+               info[i].queue,
+               info[i].waiting_ticks,
+               info[i].burst_time,
                state,
                info[i].sz,
                info[i].name);

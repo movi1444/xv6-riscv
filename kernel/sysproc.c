@@ -135,23 +135,27 @@ sys_getprocs(void)
     struct proc *p;
 
     for (p = proc; p < &proc[NPROC] && count < max; p++) {
-        acquire(&wait_lock);
-        acquire(&p->lock);
+      acquire(&wait_lock);
+      acquire(&p->lock);
 
-        if (p->state != UNUSED) {
-            info[count].pid = p->pid;
+      if (p->state != UNUSED) {
+          info[count].pid = p->pid;
 
-            if (p->parent == 0)
-                info[count].ppid = 0;
-            else
-                info[count].ppid = p->parent->pid;
+          if (p->parent == 0)
+              info[count].ppid = 0;
+          else
+              info[count].ppid = p->parent->pid;
 
-            info[count].state = p->state;
-            info[count].sz = p->sz;
+          info[count].state = p->state;
+          info[count].sz = p->sz;
+          info[count].queue = p->queue;
+          info[count].waiting_ticks = p->waiting_ticks;
+          info[count].burst_time = p->burst_time;
+          info[count].confidence = p->confidence;
 
-            safestrcpy(info[count].name,
-                      p->name,
-                      sizeof(info[count].name));
+          safestrcpy(info[count].name,
+                    p->name,
+                    sizeof(info[count].name));
 
             count++;
         }
@@ -171,4 +175,26 @@ sys_getprocs(void)
     return -1;
 
     return count;
+}
+
+uint64
+sys_setburst(void)
+{
+    int burst_time, confidence;
+    argint(0, &burst_time);
+    argint(1, &confidence);
+
+    if (burst_time <= 0)
+        return -1;
+    if (confidence < 0 || confidence > 100)
+        return -1;
+
+    struct proc *p = myproc();
+
+    acquire(&p->lock);
+    p->burst_time = burst_time;
+    p->confidence = confidence;
+    release(&p->lock);
+
+    return 0;
 }
