@@ -375,6 +375,9 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
   #ifdef MLFQ
     mlfq_init_proc(p, MLFQ_QUEUE_3);
   #endif
