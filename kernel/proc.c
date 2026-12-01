@@ -301,38 +301,75 @@ cfs_pick_next(void)
   struct proc *best = 0;
   uint64 min_vruntime = ~0ULL;
   int best_pid = 0;
+  uint64 total_weight = 0;
 
   acquire(&cfs_sched_lock);
 
   for (p = proc; p < &proc[NPROC]; p++) {
-    acquire(&p->lock);
+  acquire(&p->lock);
 
-    if (p->state == RUNNABLE &&
-        (best == 0 ||
-         p->vruntime < min_vruntime ||
-         (p->vruntime == min_vruntime && p->pid < best_pid))) {
-      best = p;
-      min_vruntime = p->vruntime;
-      best_pid = p->pid;
-    }
+  if (p->state == RUNNABLE || p->state == RUNNING)
+    total_weight += p->weight;
 
-    release(&p->lock);
+  if (p->state == RUNNABLE &&
+      (best == 0 ||
+       p->vruntime < min_vruntime ||
+       (p->vruntime == min_vruntime && p->pid < best_pid))) {
+    best = p;
+    min_vruntime = p->vruntime;
+    best_pid = p->pid;
   }
+
+  release(&p->lock);
+}
 
   if (best != 0) {
     acquire(&best->lock);
 
     if (best->state == RUNNABLE) {
-      best->state = RUNNING;
-      release(&cfs_sched_lock);
-      return best;
-    }
+    best->state = RUNNING;
+
+    best->cfs_exec_ticks = 0;
+
+    uint64 slice = (12ULL * best->weight) / total_weight;
+
+    if (slice < 2)
+      slice = 2;
+
+    best->cfs_slice_ticks = slice;
+
+    release(&cfs_sched_lock);
+    return best;
+  }
 
     release(&best->lock);
   }
 
   release(&cfs_sched_lock);
   return 0;
+}
+
+int
+cfs_tick(struct proc *p)
+{
+  int expired = 0;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  if (p->state == RUNNING && p->weight > 0) {
+    p->vruntime += (1024ULL * 1024) / p->weight;
+    p->cfs_exec_ticks++;
+
+    if (p->cfs_exec_ticks >= p->cfs_slice_ticks)
+      expired = 1;
+  }
+
+  release(&p->lock);
+
+  return expired;
 }
 #endif
 
@@ -449,6 +486,8 @@ found:
   p->nice = 0;
   p->weight = 1024;
   p->vruntime = 0;
+  p->cfs_exec_ticks = 0;
+  p->cfs_slice_ticks = 2;
   #ifdef MLFQ
     mlfq_init_proc(p, MLFQ_QUEUE_3);
   #endif
