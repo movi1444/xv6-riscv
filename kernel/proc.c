@@ -6,9 +6,33 @@
 #include "proc.h"
 #include "defs.h"
 
+static const uint nice_weights[40] = {
+  88761, 71755, 56483, 46273, 36291,
+  29154, 23254, 18705, 14949, 11916,
+  9548, 7620, 6100, 4904, 3906,
+  3121, 2501, 1991, 1586, 1277,
+  1024, 820, 655, 526, 423,
+  335, 272, 215, 172, 137,
+  110, 87, 70, 56, 45,
+  36, 29, 23, 18, 15
+};
+
+int
+nice_to_weight(int nice)
+{
+  if (nice < -20 || nice > 19)
+    return -1;
+
+  return nice_weights[nice + 20];
+}
+
 struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
+
+#ifdef CFS
+  static struct spinlock cfs_sched_lock;
+#endif
 
 struct proc *initproc;
 
@@ -269,6 +293,86 @@ mlfq_pick_next(void)
 }
 #endif
 
+#ifdef CFS
+static struct proc *
+cfs_pick_next(void)
+{
+  struct proc *p;
+  struct proc *best = 0;
+  uint64 min_vruntime = ~0ULL;
+  int best_pid = 0;
+  uint64 total_weight = 0;
+
+  acquire(&cfs_sched_lock);
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+  acquire(&p->lock);
+
+  if (p->state == RUNNABLE || p->state == RUNNING)
+    total_weight += p->weight;
+
+  if (p->state == RUNNABLE &&
+      (best == 0 ||
+       p->vruntime < min_vruntime ||
+       (p->vruntime == min_vruntime && p->pid < best_pid))) {
+    best = p;
+    min_vruntime = p->vruntime;
+    best_pid = p->pid;
+  }
+
+  release(&p->lock);
+}
+
+  if (best != 0) {
+    acquire(&best->lock);
+
+    if (best->state == RUNNABLE) {
+    best->state = RUNNING;
+
+    best->cfs_exec_ticks = 0;
+
+    uint64 slice = (12ULL * best->weight) / total_weight;
+
+    if (slice < 2)
+      slice = 2;
+
+    best->cfs_slice_ticks = slice;
+
+    release(&cfs_sched_lock);
+    return best;
+  }
+
+    release(&best->lock);
+  }
+
+  release(&cfs_sched_lock);
+  return 0;
+}
+
+int
+cfs_tick(struct proc *p)
+{
+  int expired = 0;
+
+  if (p == 0)
+    return 0;
+
+  acquire(&p->lock);
+
+  if (p->state == RUNNING && p->weight > 0) {
+    p->vruntime += (1024ULL * 1024) / p->weight;
+    p->cfs_exec_ticks++;
+
+    if (p->cfs_exec_ticks >= p->cfs_slice_ticks)
+      expired = 1;
+  }
+
+  release(&p->lock);
+
+  return expired;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -297,6 +401,10 @@ procinit(void)
   #ifdef MLFQ
     initlock(&mlfq_sched_lock, "mlfq_sched");
     rr_last = -1;
+  #endif
+
+  #ifdef CFS
+    initlock(&cfs_sched_lock, "cfs_sched");
   #endif
 
   for (p = proc; p < &proc[NPROC]; p++) {
@@ -353,6 +461,35 @@ allocpid()
   return pid;
 }
 
+#ifdef CFS
+// p->lock must be held.
+static void
+cfs_normalize_vruntime(struct proc *target)
+{
+  struct proc *p;
+  uint64 min_vruntime = ~0ULL;
+  int found = 0;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    if (p == target)
+      continue;
+
+    acquire(&p->lock);
+
+    if ((p->state == RUNNABLE || p->state == RUNNING) &&
+        (!found || p->vruntime < min_vruntime)) {
+      min_vruntime = p->vruntime;
+      found = 1;
+    }
+
+    release(&p->lock);
+  }
+
+  if (found && target->vruntime < min_vruntime)
+    target->vruntime = min_vruntime;
+}
+#endif
+
 // Look in the process table for an UNUSED proc.
 // If found, initialize state required to run in the kernel,
 // and return with p->lock held.
@@ -375,8 +512,17 @@ allocproc(void)
 found:
   p->pid = allocpid();
   p->state = USED;
+  p->nice = 0;
+  p->weight = 1024;
+  p->vruntime = 0;
+  p->cfs_exec_ticks = 0;
+  p->cfs_slice_ticks = 2;
   #ifdef MLFQ
     mlfq_init_proc(p, MLFQ_QUEUE_3);
+  #endif
+
+  #ifdef CFS
+    cfs_normalize_vruntime(p);
   #endif
 
   // Allocate a trapframe page.
@@ -719,6 +865,17 @@ scheduler(void)
       found = 1;
     }
 
+#elif defined(CFS)
+    p = cfs_pick_next();
+    if (p != 0) {
+      c->proc = p;
+      swtch(&c->context, &p->context);
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+      found = 1;
+    }
+
 #else
     /*
      * Original Round Robin scheduler.
@@ -854,6 +1011,7 @@ sleep(void)
 }
 
 // Wake up all processes sleeping on channel chan.
+
 void
 wakeup(void *chan)
 {
@@ -861,24 +1019,30 @@ wakeup(void *chan)
 
   for (p = proc; p < &proc[NPROC]; p++) {
     acquire(&p->lock);
-    if (p->chan == chan) {
-      // If the process is waiting for wakeups on this channel,
-      // signal that the wakeup happened by clearing p->chan.
-      p->chan = 0;
 
-      // If this waiting process has gotten so far as to actually
-      // go to sleep, also set it back to RUNNING.
+    if (p->chan == chan) {
       if (p->state == SLEEPING) {
         p->state = RUNNABLE;
+
 #ifdef MLFQ
         p->queue_enter_tick = ticks;
         p->waiting_ticks = 0;
 #endif
+
+#ifdef CFS
+        cfs_normalize_vruntime(p);
+#endif
       }
+
+      // Clear the channel to prevent sleeping
+      // if the wakeup happened before sleep().
+      p->chan = 0;
     }
+
     release(&p->lock);
   }
 }
+
 
 // Kill the process with the given pid.
 // The victim won't exit until it tries to return
@@ -898,10 +1062,13 @@ kkill(int pid)
       if (p->state == SLEEPING) {
         // Wake process from sleep().
         p->state = RUNNABLE;
-#ifdef MLFQ
+      #ifdef MLFQ
         p->queue_enter_tick = ticks;
         p->waiting_ticks = 0;
-#endif
+      #endif
+      #ifdef CFS
+        cfs_normalize_vruntime(p);
+      #endif
       }
       release(&p->lock);
       return 0;
@@ -987,7 +1154,8 @@ procdump(void)
       state = states[p->state];
     else
       state = "???";
-    printk("%d %s %s", p->pid, state, p->name);
+    printk("%d %s %s nice=%d vruntime=%lu",
+       p->pid, state, p->name, p->nice, p->vruntime);
     printk("\n");
   }
 }

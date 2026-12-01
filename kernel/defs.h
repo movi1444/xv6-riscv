@@ -92,6 +92,7 @@ void            setkilled(struct proc*);
 struct cpu*     mycpu(void);
 struct proc*    myproc();
 void            procinit(void);
+int             nice_to_weight(int);
 void            scheduler(void) __attribute__((noreturn));
 void            sched(void);
 void            sleep_prepare(void*);
@@ -105,6 +106,7 @@ int             either_copyin(void *dst, int user_src, uint64 src, uint64 len);
 void            procdump(void);
 void            mlfq_tick(void);
 int             mlfq_quantum_expired(struct proc *p);
+int             cfs_tick(struct proc *);
 
 // swtch.S
 void            swtch(struct context*, struct context*);

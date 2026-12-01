@@ -5,6 +5,8 @@ SCHEDULER ?= RR
 
 ifeq ($(SCHEDULER),MLFQ)
 SCHEDULER_FLAGS = -DMLFQ
+else ifeq ($(SCHEDULER),CFS)
+SCHEDULER_FLAGS = -DCFS
 else ifeq ($(SCHEDULER),RR)
 SCHEDULER_FLAGS = -DRR
 else
@@ -171,6 +173,7 @@ UPROGS=\
 	$U/_mlfqagingtest\
 	$U/_mlfqschedtest\
 	$U/_mlfqsmp_test\
+	$U/_cfstest\
 
 fs.img: mkfs/mkfs README $(UPROGS)
 	mkfs/mkfs fs.img README $(UPROGS)

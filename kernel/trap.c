@@ -82,13 +82,16 @@ usertrap(void)
    *   a timer interrupt occurred.
    */
   if (which_dev == 2) {
-    #ifdef MLFQ
-      if (mlfq_quantum_expired(p))
-        yield();
-    #else
-        yield();
-    #endif
-  }
+  #ifdef MLFQ
+    if (mlfq_quantum_expired(p))
+      yield();
+  #elif defined(CFS)
+    if (cfs_tick(p))
+      yield();
+  #else
+    yield();
+  #endif
+}
 
   prepare_return();
 
@@ -145,13 +148,16 @@ kerneltrap()
   }
 
   if (which_dev == 2 && myproc() != 0) {
-    #ifdef MLFQ
-      if (mlfq_quantum_expired(myproc()))
-        yield();
-    #else
+  #ifdef MLFQ
+    if (mlfq_quantum_expired(myproc()))
       yield();
-    #endif
-  }
+  #elif defined(CFS)
+    if (cfs_tick(myproc()))
+      yield();
+  #else
+    yield();
+  #endif
+}
 
   w_sepc(sepc);
   w_sstatus(sstatus);
