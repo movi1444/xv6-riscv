@@ -30,6 +30,10 @@ struct cpu cpus[NCPU];
 
 struct proc proc[NPROC];
 
+#ifdef CFS
+  static struct spinlock cfs_sched_lock;
+#endif
+
 struct proc *initproc;
 
 int nextpid = 1;
@@ -289,6 +293,49 @@ mlfq_pick_next(void)
 }
 #endif
 
+#ifdef CFS
+static struct proc *
+cfs_pick_next(void)
+{
+  struct proc *p;
+  struct proc *best = 0;
+  uint64 min_vruntime = ~0ULL;
+  int best_pid = 0;
+
+  acquire(&cfs_sched_lock);
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state == RUNNABLE &&
+        (best == 0 ||
+         p->vruntime < min_vruntime ||
+         (p->vruntime == min_vruntime && p->pid < best_pid))) {
+      best = p;
+      min_vruntime = p->vruntime;
+      best_pid = p->pid;
+    }
+
+    release(&p->lock);
+  }
+
+  if (best != 0) {
+    acquire(&best->lock);
+
+    if (best->state == RUNNABLE) {
+      best->state = RUNNING;
+      release(&cfs_sched_lock);
+      return best;
+    }
+
+    release(&best->lock);
+  }
+
+  release(&cfs_sched_lock);
+  return 0;
+}
+#endif
+
 // Allocate a page for each process's kernel stack.
 // Map it high in memory, followed by an invalid
 // guard page.
@@ -317,6 +364,10 @@ procinit(void)
   #ifdef MLFQ
     initlock(&mlfq_sched_lock, "mlfq_sched");
     rr_last = -1;
+  #endif
+
+  #ifdef CFS
+    initlock(&cfs_sched_lock, "cfs_sched");
   #endif
 
   for (p = proc; p < &proc[NPROC]; p++) {
@@ -733,6 +784,17 @@ scheduler(void)
 
 #ifdef MLFQ
     p = mlfq_pick_next();
+    if (p != 0) {
+      c->proc = p;
+      swtch(&c->context, &p->context);
+      mycpu()->intena = 0;
+      c->proc = 0;
+      release(&p->lock);
+      found = 1;
+    }
+
+#elif defined(CFS)
+    p = cfs_pick_next();
     if (p != 0) {
       c->proc = p;
       swtch(&c->context, &p->context);
