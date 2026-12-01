@@ -198,3 +198,33 @@ sys_setburst(void)
 
     return 0;
 }
+
+uint64
+sys_setnice(void)
+{
+  int pid, nice;
+
+  argint(0, &pid);
+  argint(1, &nice);
+
+  int weight = nice_to_weight(nice);
+  if (weight < 0)
+    return -1;
+
+  struct proc *p;
+
+  for (p = proc; p < &proc[NPROC]; p++) {
+    acquire(&p->lock);
+
+    if (p->state != UNUSED && p->pid == pid) {
+      p->nice = nice;
+      p->weight = weight;
+      release(&p->lock);
+      return 0;
+    }
+
+    release(&p->lock);
+  }
+
+  return -1;
+}
